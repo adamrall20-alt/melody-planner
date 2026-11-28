@@ -12,6 +12,21 @@ const SERVER_ENTRY = path.resolve(PROJECT_DIR, 'dist-server', 'server', 'index.j
 const SERVER_LOG = '/tmp/melody-planner-server.log';
 
 let serverStartPromise = null;
+let managedServerChild = null;
+
+function stopManagedServer() {
+  if (!managedServerChild || managedServerChild.killed) {
+    managedServerChild = null;
+    return;
+  }
+  const child = managedServerChild;
+  managedServerChild = null;
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    // already exited
+  }
+}
 
 app.setName('Melody Planner');
 
@@ -124,19 +139,25 @@ async function ensureLocalServerRunning() {
 
     const child = spawn(cmd, args, {
       cwd: PROJECT_DIR,
-      detached: true,
+      detached: false,
       stdio: ['ignore', logFd, logFd],
       env: { ...process.env, PORT: String(port) },
     });
+    managedServerChild = child;
 
     child.on('exit', (code) => {
       exitedEarly = true;
       exitCode = code;
+      if (managedServerChild === child) {
+        managedServerChild = null;
+      }
     });
     child.on('error', () => {
       exitedEarly = true;
+      if (managedServerChild === child) {
+        managedServerChild = null;
+      }
     });
-    child.unref();
     fs.closeSync(logFd);
 
     // Wait up to 60s so macOS Files & Folders / Google Drive permission prompts can be accepted
@@ -255,6 +276,18 @@ app.whenReady().then(() => {
       createWindow();
     }
   });
+});
+
+app.on('before-quit', () => {
+  stopManagedServer();
+});
+
+app.on('will-quit', () => {
+  stopManagedServer();
+});
+
+process.on('exit', () => {
+  stopManagedServer();
 });
 
 app.on('window-all-closed', () => {
