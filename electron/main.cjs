@@ -1,5 +1,14 @@
-const { app, BrowserWindow, nativeImage } = require('electron');
-const { spawn } = require('node:child_process');
+const {
+  app,
+  BrowserWindow,
+  Menu,
+  Tray,
+  ipcMain,
+  nativeImage,
+  screen,
+  shell,
+} = require('electron');
+const { spawn, execFile } = require('node:child_process');
 const http = require('node:http');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -8,11 +17,66 @@ const isDev = process.env.NODE_ENV === 'development';
 const APP_URL = process.env.MELODY_APP_URL || (isDev ? 'http://localhost:5173' : 'http://localhost:4310');
 const PROJECT_DIR = path.resolve(__dirname, '..');
 const ICON_PATH = path.resolve(PROJECT_DIR, 'public', 'mac-icon.png');
+const LOGO_PATH = path.resolve(PROJECT_DIR, 'public', 'melody-logo.png');
+const PRELOAD_PATH = path.resolve(__dirname, 'preload.cjs');
+const INPUT_MONITOR_BIN = path.resolve(__dirname, 'native', 'input-monitor');
 const SERVER_ENTRY = path.resolve(PROJECT_DIR, 'dist-server', 'server', 'index.js');
 const SERVER_LOG = '/tmp/melody-planner-server.log';
 
+const SIZE_DIMENSIONS = {
+  small: { width: 190, height: 230 },
+  medium: { width: 250, height: 300 },
+  large: { width: 320, height: 380 },
+};
+
 let serverStartPromise = null;
 let managedServerChild = null;
+let plannerWin = null;
+let companionWin = null;
+let tray = null;
+let inputMonitorChild = null;
+let cursorPollTimer = null;
+let activeAppPollTimer = null;
+let lastActiveAppKey = '';
+let isQuitting = false;
+
+let companionConfig = {
+  energy: 'lively',
+  size: 'medium',
+  soundEnabled: true,
+  accessibilityTrusted: false,
+};
+
+function getConfigPath() {
+  return path.join(app.getPath('userData'), 'companion-config.json');
+}
+
+function loadCompanionConfig() {
+  try {
+    const raw = fs.readFileSync(getConfigPath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (['calm', 'lively', 'sleepy'].includes(parsed.energy)) {
+      companionConfig.energy = parsed.energy;
+    }
+    if (['small', 'medium', 'large'].includes(parsed.size)) {
+      companionConfig.size = parsed.size;
+    }
+    if (typeof parsed.soundEnabled === 'boolean') {
+      companionConfig.soundEnabled = parsed.soundEnabled;
+    }
+  } catch {
+    // Use defaults
+  }
+}
+
+function saveCompanionConfig() {
+  try {
+    const { energy, size, soundEnabled } = companionConfig;
+    fs.writeFileSync(getConfigPath(), JSON.stringify({ energy, size, soundEnabled }, null, 2));
+  } catch {
+    // Non-fatal
+  }
+}
 
 function stopManagedServer() {
   if (!managedServerChild || managedServerChild.killed) {
@@ -28,6 +92,32 @@ function stopManagedServer() {
   }
 }
 
+function stopInputMonitor() {
+  if (!inputMonitorChild || inputMonitorChild.killed) {
+    inputMonitorChild = null;
+    return;
+  }
+  const child = inputMonitorChild;
+  inputMonitorChild = null;
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    // already exited
+  }
+}
+
+function stopBackgroundPollers() {
+  if (cursorPollTimer) {
+    clearInterval(cursorPollTimer);
+    cursorPollTimer = null;
+  }
+  if (activeAppPollTimer) {
+    clearInterval(activeAppPollTimer);
+    activeAppPollTimer = null;
+  }
+  stopInputMonitor();
+}
+
 app.setName('Melody Planner');
 
 function getAppIcon() {
@@ -35,12 +125,19 @@ function getAppIcon() {
     const img = nativeImage.createFromPath(ICON_PATH);
     if (!img.isEmpty()) return img;
   }
-  const fallback = path.resolve(PROJECT_DIR, 'public', 'melody-logo.png');
-  if (fs.existsSync(fallback)) {
-    const img = nativeImage.createFromPath(fallback);
+  if (fs.existsSync(LOGO_PATH)) {
+    const img = nativeImage.createFromPath(LOGO_PATH);
     if (!img.isEmpty()) return img;
   }
   return undefined;
+}
+
+function getTrayIcon() {
+  const sourcePath = fs.existsSync(LOGO_PATH) ? LOGO_PATH : ICON_PATH;
+  if (!fs.existsSync(sourcePath)) return nativeImage.createEmpty();
+  const img = nativeImage.createFromPath(sourcePath);
+  if (img.isEmpty()) return img;
+  return img.resize({ width: 18, height: 18, quality: 'best' });
 }
 
 function checkHealth(healthUrl, timeoutMs = 1500) {
@@ -160,7 +257,6 @@ async function ensureLocalServerRunning() {
     });
     fs.closeSync(logFd);
 
-    // Wait up to 60s so macOS Files & Folders / Google Drive permission prompts can be accepted
     for (let i = 0; i < 240; i += 1) {
       if (await checkHealth(healthUrl)) {
         return { ok: true };
@@ -189,25 +285,395 @@ async function ensureLocalServerRunning() {
   }
 }
 
-async function createWindow() {
-  const icon = getAppIcon();
+function sendToCompanion(payload) {
+  if (!companionWin || companionWin.isDestroyed()) return;
+  companionWin.webContents.send('companion:event', payload);
+}
+
+function buildCompanionUrl() {
+  const url = new URL(APP_URL);
+  url.searchParams.set('mode', 'companion');
+  return url.toString();
+}
+
+function getWorkAreaForCompanion() {
+  if (companionWin && !companionWin.isDestroyed()) {
+    const bounds = companionWin.getBounds();
+    const center = {
+      x: bounds.x + Math.round(bounds.width / 2),
+      y: bounds.y + Math.round(bounds.height / 2),
+    };
+    return screen.getDisplayNearestPoint(center).workArea;
+  }
+  return screen.getPrimaryDisplay().workArea;
+}
+
+function applyCompanionSize(sizeKey) {
+  const dims = SIZE_DIMENSIONS[sizeKey] || SIZE_DIMENSIONS.medium;
+  if (!companionWin || companionWin.isDestroyed()) return;
+  const oldBounds = companionWin.getBounds();
+  const workArea = getWorkAreaForCompanion();
+  // Anchor bottom-center so resizing grows upward from her feet
+  const centerX = oldBounds.x + oldBounds.width / 2;
+  const bottomY = oldBounds.y + oldBounds.height;
+  const nextX = Math.max(
+    workArea.x,
+    Math.min(workArea.x + workArea.width - dims.width, Math.round(centerX - dims.width / 2))
+  );
+  const nextY = Math.max(
+    workArea.y,
+    Math.min(workArea.y + workArea.height - dims.height, Math.round(bottomY - dims.height))
+  );
+  companionWin.setBounds({
+    x: nextX,
+    y: nextY,
+    width: dims.width,
+    height: dims.height,
+  });
+}
+
+function updateCompanionConfig(patch) {
+  let sizeChanged = false;
+  if (patch.energy && ['calm', 'lively', 'sleepy'].includes(patch.energy)) {
+    companionConfig.energy = patch.energy;
+  }
+  if (patch.size && ['small', 'medium', 'large'].includes(patch.size)) {
+    if (companionConfig.size !== patch.size) {
+      sizeChanged = true;
+    }
+    companionConfig.size = patch.size;
+  }
+  if (typeof patch.soundEnabled === 'boolean') {
+    companionConfig.soundEnabled = patch.soundEnabled;
+  }
+  if (typeof patch.accessibilityTrusted === 'boolean') {
+    companionConfig.accessibilityTrusted = patch.accessibilityTrusted;
+  }
+  saveCompanionConfig();
+  if (sizeChanged) {
+    applyCompanionSize(companionConfig.size);
+  }
+  sendToCompanion({ type: 'config', config: { ...companionConfig } });
+  refreshTrayMenu();
+  return { ...companionConfig };
+}
+
+function startInputMonitor(promptForPermission = false) {
+  if (process.platform !== 'darwin') return;
+  if (!fs.existsSync(INPUT_MONITOR_BIN)) return;
+
+  stopInputMonitor();
+
+  const args = promptForPermission ? ['--prompt'] : [];
+  const child = spawn(INPUT_MONITOR_BIN, args, {
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  inputMonitorChild = child;
+
+  let buffer = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    buffer += chunk;
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const msg = JSON.parse(trimmed);
+        if (msg.type === 'status') {
+          const trusted = Boolean(msg.trusted);
+          if (companionConfig.accessibilityTrusted !== trusted) {
+            companionConfig.accessibilityTrusted = trusted;
+            sendToCompanion({ type: 'config', config: { ...companionConfig } });
+            refreshTrayMenu();
+          }
+        } else if (msg.type === 'click' || msg.type === 'typing') {
+          sendToCompanion(msg);
+        }
+      } catch {
+        // Ignore malformed line
+      }
+    }
+  });
+
+  child.on('exit', () => {
+    if (inputMonitorChild === child) {
+      inputMonitorChild = null;
+    }
+  });
+}
+
+function pollActiveApp() {
+  if (process.platform !== 'darwin') return;
+  if (!companionWin || companionWin.isDestroyed() || !companionWin.isVisible()) return;
+
+  const script = `
+    tell application "System Events"
+      set frontApp to first application process whose frontmost is true
+      set appName to name of frontApp
+      set winTitle to ""
+      try
+        set winTitle to name of front window of frontApp
+      end try
+      return appName & "|||" & winTitle
+    end tell
+  `;
+
+  execFile('osascript', ['-e', script], { timeout: 2000 }, (err, stdout) => {
+    if (err || !stdout) return;
+    const [appName = '', windowTitle = ''] = stdout.trim().split('|||');
+    const cleanApp = appName.trim();
+    const cleanTitle = windowTitle.trim();
+    if (!cleanApp) return;
+    const key = `${cleanApp}|||${cleanTitle}`;
+    if (key === lastActiveAppKey) return;
+    lastActiveAppKey = key;
+    sendToCompanion({
+      type: 'active-app',
+      appName: cleanApp,
+      windowTitle: cleanTitle,
+    });
+  });
+}
+
+function startBackgroundPollers() {
+  if (!cursorPollTimer) {
+    let lastCursorX = -1;
+    let lastCursorY = -1;
+    let tickCount = 0;
+
+    cursorPollTimer = setInterval(() => {
+      if (!companionWin || companionWin.isDestroyed() || !companionWin.isVisible()) return;
+      const pt = screen.getCursorScreenPoint();
+      tickCount += 1;
+      // Send whenever cursor moved, or every ~500ms as heartbeat
+      if (pt.x === lastCursorX && pt.y === lastCursorY && tickCount % 10 !== 0) {
+        return;
+      }
+      lastCursorX = pt.x;
+      lastCursorY = pt.y;
+      const bounds = companionWin.getBounds();
+      const workArea = getWorkAreaForCompanion();
+      sendToCompanion({
+        type: 'cursor',
+        x: pt.x,
+        y: pt.y,
+        windowX: bounds.x,
+        windowY: bounds.y,
+        windowWidth: bounds.width,
+        windowHeight: bounds.height,
+        workArea,
+      });
+    }, 50);
+  }
+
+  if (!activeAppPollTimer) {
+    pollActiveApp();
+    activeAppPollTimer = setInterval(pollActiveApp, 2500);
+  }
+
+  if (!inputMonitorChild) {
+    startInputMonitor(false);
+  }
+}
+
+function buildActionMenuTemplate(isContextMenu = false) {
+  const isVisible = Boolean(companionWin && !companionWin.isDestroyed() && companionWin.isVisible());
+
+  const template = [];
+
+  if (!isContextMenu) {
+    template.push(
+      {
+        label: isVisible ? 'Hide Desktop Melody' : 'Show Desktop Melody',
+        click: () => toggleCompanionWindow(),
+      },
+      {
+        label: 'Open Melody Planner',
+        click: () => openOrFocusPlannerWindow(),
+      },
+      { type: 'separator' }
+    );
+  }
+
+  template.push(
+    {
+      label: 'Dance ♪',
+      enabled: isVisible,
+      click: () => sendToCompanion({ type: 'command', action: 'dance' }),
+    },
+    {
+      label: 'Wave Hi!',
+      enabled: isVisible,
+      click: () => sendToCompanion({ type: 'command', action: 'wave' }),
+    },
+    {
+      label: 'Come to Cursor',
+      enabled: isVisible,
+      click: () => sendToCompanion({ type: 'command', action: 'come-here' }),
+    },
+    {
+      label: 'Sit & Chill',
+      enabled: isVisible,
+      click: () => sendToCompanion({ type: 'command', action: 'sit' }),
+    },
+    { type: 'separator' },
+    {
+      label: 'Energy',
+      submenu: [
+        {
+          label: 'Lively',
+          type: 'radio',
+          checked: companionConfig.energy === 'lively',
+          click: () => updateCompanionConfig({ energy: 'lively' }),
+        },
+        {
+          label: 'Calm',
+          type: 'radio',
+          checked: companionConfig.energy === 'calm',
+          click: () => updateCompanionConfig({ energy: 'calm' }),
+        },
+        {
+          label: 'Sleepy',
+          type: 'radio',
+          checked: companionConfig.energy === 'sleepy',
+          click: () => updateCompanionConfig({ energy: 'sleepy' }),
+        },
+      ],
+    },
+    {
+      label: 'Size',
+      submenu: [
+        {
+          label: 'Small',
+          type: 'radio',
+          checked: companionConfig.size === 'small',
+          click: () => updateCompanionConfig({ size: 'small' }),
+        },
+        {
+          label: 'Medium',
+          type: 'radio',
+          checked: companionConfig.size === 'medium',
+          click: () => updateCompanionConfig({ size: 'medium' }),
+        },
+        {
+          label: 'Large',
+          type: 'radio',
+          checked: companionConfig.size === 'large',
+          click: () => updateCompanionConfig({ size: 'large' }),
+        },
+      ],
+    },
+    {
+      label: 'Sound Effects',
+      type: 'checkbox',
+      checked: companionConfig.soundEnabled,
+      click: (item) => updateCompanionConfig({ soundEnabled: item.checked }),
+    }
+  );
+
+  if (process.platform === 'darwin') {
+    template.push({
+      label: companionConfig.accessibilityTrusted
+        ? 'Global Click/Typing Reactions (Active)'
+        : 'Enable Global Click/Typing Reactions…',
+      enabled: !companionConfig.accessibilityTrusted,
+      click: () => {
+        startInputMonitor(true);
+        void shell.openExternal(
+          'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'
+        );
+      },
+    });
+  }
+
+  if (isContextMenu) {
+    template.push(
+      { type: 'separator' },
+      {
+        label: 'Open Melody Planner',
+        click: () => openOrFocusPlannerWindow(),
+      },
+      {
+        label: 'Hide Melody',
+        click: () => {
+          if (companionWin && !companionWin.isDestroyed()) {
+            companionWin.hide();
+            refreshTrayMenu();
+          }
+        },
+      }
+    );
+  } else {
+    template.push(
+      { type: 'separator' },
+      {
+        label: 'Quit Melody',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
+      }
+    );
+  }
+
+  return template;
+}
+
+function refreshTrayMenu() {
+  if (!tray) return;
+  tray.setContextMenu(Menu.buildFromTemplate(buildActionMenuTemplate(false)));
+}
+
+function createTray() {
+  if (tray) return;
+  tray = new Tray(getTrayIcon());
+  tray.setToolTip('Melody Desktop Companion');
+  refreshTrayMenu();
+}
+
+function createCompanionWindow() {
+  if (companionWin && !companionWin.isDestroyed()) {
+    companionWin.showInactive();
+    refreshTrayMenu();
+    return companionWin;
+  }
+
+  const dims = SIZE_DIMENSIONS[companionConfig.size] || SIZE_DIMENSIONS.medium;
+  const workArea = screen.getPrimaryDisplay().workArea;
+  const startX = Math.round(workArea.x + workArea.width - dims.width - 48);
+  const startY = Math.round(workArea.y + workArea.height - dims.height);
+
   const win = new BrowserWindow({
-    width: 1440,
-    height: 900,
-    minWidth: 1024,
-    minHeight: 680,
-    title: 'Melody Planner',
-    backgroundColor: '#d6f0fc',
-    icon,
-    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    x: startX,
+    y: startY,
+    width: dims.width,
+    height: dims.height,
+    transparent: true,
+    frame: false,
+    hasShadow: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    focusable: false,
+    backgroundColor: '#00000000',
     webPreferences: {
+      preload: PRELOAD_PATH,
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
     },
   });
 
-  // Prevent navigation or popups to untrusted external URLs inside Electron
+  win.setAlwaysOnTop(true, 'floating');
+  // Follow user across all macOS Spaces, but stay hidden over fullscreen apps/videos
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: false });
+
   const allowedOrigin = new URL(APP_URL).origin;
   win.webContents.on('will-navigate', (event, url) => {
     try {
@@ -220,11 +686,89 @@ async function createWindow() {
   });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
+  win.on('closed', () => {
+    if (companionWin === win) {
+      companionWin = null;
+      refreshTrayMenu();
+    }
+  });
+
+  win.loadURL(buildCompanionUrl());
+  companionWin = win;
+  startBackgroundPollers();
+  refreshTrayMenu();
+  return win;
+}
+
+function toggleCompanionWindow() {
+  if (!companionWin || companionWin.isDestroyed()) {
+    createCompanionWindow();
+    return true;
+  }
+  if (companionWin.isVisible()) {
+    companionWin.hide();
+    refreshTrayMenu();
+    return false;
+  }
+  companionWin.showInactive();
+  startBackgroundPollers();
+  refreshTrayMenu();
+  return true;
+}
+
+async function openOrFocusPlannerWindow() {
+  if (plannerWin && !plannerWin.isDestroyed()) {
+    if (plannerWin.isMinimized()) plannerWin.restore();
+    plannerWin.show();
+    plannerWin.focus();
+    return plannerWin;
+  }
+  return createPlannerWindow();
+}
+
+async function createPlannerWindow() {
+  const icon = getAppIcon();
+  const win = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 1024,
+    minHeight: 680,
+    title: 'Melody Planner',
+    backgroundColor: '#d6f0fc',
+    icon,
+    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    webPreferences: {
+      preload: PRELOAD_PATH,
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+    },
+  });
+
+  plannerWin = win;
+
+  const allowedOrigin = new URL(APP_URL).origin;
+  win.webContents.on('will-navigate', (event, url) => {
+    try {
+      if (new URL(url).origin !== allowedOrigin) {
+        event.preventDefault();
+      }
+    } catch {
+      event.preventDefault();
+    }
+  });
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+  win.on('closed', () => {
+    if (plannerWin === win) {
+      plannerWin = null;
+    }
+  });
+
   if (process.platform === 'darwin' && icon && app.dock) {
     app.dock.setIcon(icon);
   }
 
-  // If the server is already up, load immediately; otherwise show a starting screen while booting it
   let alreadyUp = isDev;
   if (!isDev) {
     try {
@@ -238,7 +782,8 @@ async function createWindow() {
 
   if (alreadyUp) {
     win.loadURL(APP_URL);
-    return;
+    createCompanionWindow();
+    return win;
   }
 
   win.loadURL(
@@ -249,10 +794,11 @@ async function createWindow() {
   );
 
   const result = await ensureLocalServerRunning();
-  if (win.isDestroyed()) return;
+  if (win.isDestroyed()) return win;
 
   if (result.ok) {
     win.loadURL(APP_URL);
+    createCompanionWindow();
   } else {
     win.loadURL(
       renderStatusHtml(
@@ -262,36 +808,111 @@ async function createWindow() {
       )
     );
   }
+  return win;
+}
+
+function registerIpcHandlers() {
+  ipcMain.on('companion:set-position', (_event, { x, y }) => {
+    if (!companionWin || companionWin.isDestroyed()) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    companionWin.setPosition(Math.round(x), Math.round(y), false);
+  });
+
+  ipcMain.on('companion:set-ignore-mouse', (_event, ignore) => {
+    if (!companionWin || companionWin.isDestroyed()) return;
+    companionWin.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
+  });
+
+  ipcMain.handle('companion:get-screen-state', () => {
+    const workArea = getWorkAreaForCompanion();
+    const cursor = screen.getCursorScreenPoint();
+    const bounds =
+      companionWin && !companionWin.isDestroyed()
+        ? companionWin.getBounds()
+        : { x: workArea.x, y: workArea.y, width: 250, height: 300 };
+    return {
+      windowX: bounds.x,
+      windowY: bounds.y,
+      windowWidth: bounds.width,
+      windowHeight: bounds.height,
+      workArea,
+      cursor,
+    };
+  });
+
+  ipcMain.handle('companion:get-config', () => ({ ...companionConfig }));
+
+  ipcMain.handle('companion:update-config', (_event, patch) => {
+    return updateCompanionConfig(patch || {});
+  });
+
+  ipcMain.on('companion:show-context-menu', () => {
+    if (!companionWin || companionWin.isDestroyed()) return;
+    const menu = Menu.buildFromTemplate(buildActionMenuTemplate(true));
+    menu.popup({ window: companionWin });
+  });
+
+  ipcMain.on('planner:open', () => {
+    void openOrFocusPlannerWindow();
+  });
+
+  ipcMain.handle('companion:toggle', () => toggleCompanionWindow());
+
+  ipcMain.handle('companion:is-visible', () =>
+    Boolean(companionWin && !companionWin.isDestroyed() && companionWin.isVisible())
+  );
+
+  ipcMain.on('companion:request-accessibility', () => {
+    startInputMonitor(true);
+    void shell.openExternal(
+      'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'
+    );
+  });
+
+  ipcMain.on('companion:planner-event', (_event, payload) => {
+    if (!payload || !payload.kind) return;
+    sendToCompanion({
+      type: 'planner-event',
+      kind: payload.kind,
+      label: payload.label || null,
+    });
+  });
 }
 
 app.whenReady().then(() => {
+  loadCompanionConfig();
+  registerIpcHandlers();
+  createTray();
+
   const icon = getAppIcon();
   if (process.platform === 'darwin' && icon && app.dock) {
     app.dock.setIcon(icon);
   }
-  createWindow();
+  void createPlannerWindow();
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
+    void openOrFocusPlannerWindow();
   });
 });
 
 app.on('before-quit', () => {
+  isQuitting = true;
+  stopBackgroundPollers();
   stopManagedServer();
 });
 
 app.on('will-quit', () => {
+  stopBackgroundPollers();
   stopManagedServer();
 });
 
 process.on('exit', () => {
+  stopBackgroundPollers();
   stopManagedServer();
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (process.platform !== 'darwin' && isQuitting) {
     app.quit();
   }
 });

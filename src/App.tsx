@@ -13,6 +13,7 @@ import {
   Moon,
   Settings,
   ShieldCheck,
+  Sparkles,
   Star,
   Sun,
   Trophy,
@@ -81,6 +82,21 @@ export function App() {
   const [tokenInput, setTokenInput] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [unlocking, setUnlocking] = useState(false);
+  const [companionVisible, setCompanionVisible] = useState(true);
+  const isElectronDesktop = Boolean(window.melodyDesktop?.isElectron);
+
+  useEffect(() => {
+    if (!window.melodyDesktop) return;
+    void window.melodyDesktop.isCompanionVisible().then((vis) => {
+      setCompanionVisible(vis);
+    });
+  }, []);
+
+  const handleToggleDesktopCompanion = async () => {
+    if (!window.melodyDesktop) return;
+    const next = await window.melodyDesktop.toggleCompanion();
+    setCompanionVisible(next);
+  };
 
   // Check authentication (and handle one-tap ?pair=<token> phone links)
   useEffect(() => {
@@ -202,13 +218,16 @@ export function App() {
   useEffect(() => {
     if (runningEntry) {
       setMood('focus');
+      window.melodyDesktop?.notifyPlannerEvent('focus', runningEntry.title);
     } else if (mood === 'focus') {
       setMood('idle');
+      window.melodyDesktop?.notifyPlannerEvent('idle');
     }
   }, [runningEntry]);
 
   const triggerCelebrate = () => {
     setMood('celebrate');
+    window.melodyDesktop?.notifyPlannerEvent('celebrate');
     setTimeout(() => {
       setMood(runningEntry ? 'focus' : 'idle');
     }, 3000);
@@ -362,6 +381,27 @@ export function App() {
             onChange={(e) => setSelectedDate(e.target.value)}
             className="w-[116px] rounded-xl border border-[var(--border-card)] bg-[var(--bg-input)] px-2 py-1.5 text-xs font-semibold text-[var(--text-main)] focus:border-[var(--accent)] focus:outline-none sm:w-auto sm:px-2.5"
           />
+          {isElectronDesktop && (
+            <button
+              type="button"
+              onClick={() => void handleToggleDesktopCompanion()}
+              className={`inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-card)] px-2.5 py-1.5 text-xs font-extrabold transition hover:brightness-95 ${
+                companionVisible
+                  ? 'bg-[var(--pastel-pink)] text-[var(--text-main)]'
+                  : 'bg-[var(--bg-input)] text-[var(--text-muted)]'
+              }`}
+              title={
+                companionVisible
+                  ? 'Hide transparent desktop Melody'
+                  : 'Show transparent desktop Melody'
+              }
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">
+                {companionVisible ? 'Buddy On' : 'Buddy Off'}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() =>

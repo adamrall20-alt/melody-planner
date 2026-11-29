@@ -16,6 +16,7 @@
     "start:lan": "MELODY_LAN=1 node dist-server/server/index.js",
     "build:web": "tsc --noEmit && vite build",
     "build:server": "tsc -p tsconfig.server.json",
+    "build:helper": "swiftc -O electron/native/input-monitor.swift -o electron/native/input-monitor",
     "build": "npm run build:web && npm run build:server",
     "typecheck": "tsc --noEmit"
   },
