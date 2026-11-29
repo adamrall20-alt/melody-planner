@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import {
   Play,
   Pause,
@@ -26,7 +26,10 @@ import { api } from '@/lib/api';
 import { formatClock, formatDuration } from '@/lib/date';
 import { ambientAudio, type AmbientTrackId } from '@/lib/ambientAudio';
 import { MarkdownPreview } from '@/components/study/MarkdownPreview';
-import { StudyRoomScene } from '@/components/study/StudyRoomScene';
+
+const StudyRoomScene = lazy(async () => ({
+  default: (await import('@/components/study/StudyRoomScene')).StudyRoomScene,
+}));
 
 interface StudyPanelProps {
   categories: Category[];
@@ -311,13 +314,15 @@ export function StudyPanel({
     <div className="grid gap-4 lg:h-full lg:grid-cols-2">
       {/* Left 50%: 3D Cozy Study Room with Melody reading on bed */}
       <div className="min-h-0">
-        <StudyRoomScene
-          theme={theme}
-          eyeTracking={eyeTracking}
-          isFocusing={isRunning && phase === 'focus'}
-          celebrating={celebrating}
-          topicLabel={topic || noteTitle || runningEntry?.title}
-        />
+        <Suspense fallback={null}>
+          <StudyRoomScene
+            theme={theme}
+            eyeTracking={eyeTracking}
+            isFocusing={isRunning && phase === 'focus'}
+            celebrating={celebrating}
+            topicLabel={topic || noteTitle || runningEntry?.title}
+          />
+        </Suspense>
       </div>
 
       {/* Right 50%: Focus Timer, Ambient Audio & Obsidian-Style Markdown Study Notes */}

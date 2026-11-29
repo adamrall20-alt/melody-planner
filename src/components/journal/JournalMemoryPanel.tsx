@@ -554,7 +554,13 @@ export function JournalMemoryPanel({
                   className="cozy-card group flex flex-col overflow-hidden rounded-3xl"
                 >
                   {mem.media_url && (
-                    <img src={mem.media_url} alt={mem.title} className="h-40 w-full object-cover" />
+                    <img
+                      src={mem.media_url}
+                      alt={mem.title}
+                      loading="lazy"
+                      decoding="async"
+                      className="h-40 w-full object-cover"
+                    />
                   )}
                   <div className="flex flex-1 flex-col justify-between p-4">
                     <div>

@@ -574,17 +574,6 @@ apiRouter.get('/history', (req, res) => {
 // ─── All-Time Global Totals ───────────────────────────────────────────────────
 apiRouter.get('/stats/totals', (_req, res) => {
     const db = getDb();
-    const manualRow = db
-        .prepare(`SELECT
-         COALESCE(SUM(
-           CASE
-             WHEN ended_at IS NOT NULL THEN CAST((julianday(ended_at) - julianday(started_at)) * 86400 AS INTEGER)
-             ELSE CAST((julianday('now') - julianday(started_at)) * 86400 AS INTEGER)
-           END
-         ), 0) as total_manual_sec,
-         COUNT(*) as total_sessions
-       FROM time_entries`)
-        .get();
     const appRow = db
         .prepare('SELECT COALESCE(SUM(duration_sec), 0) as total_app_sec FROM app_usage_logs')
         .get();
@@ -593,6 +582,7 @@ apiRouter.get('/stats/totals', (_req, res) => {
          te.category_id,
          COALESCE(c.name, 'Uncategorized') as category_name,
          COALESCE(c.color, '#a8a29e') as category_color,
+         COUNT(*) as session_count,
          COALESCE(SUM(
            CASE
              WHEN te.ended_at IS NOT NULL THEN CAST((julianday(te.ended_at) - julianday(te.started_at)) * 86400 AS INTEGER)
@@ -605,12 +595,19 @@ apiRouter.get('/stats/totals', (_req, res) => {
        ORDER BY total_sec DESC`)
         .all();
     const studyRow = byCategory.find((c) => c.category_name.toLowerCase() === 'study');
+    let manualSeconds = 0;
+    let totalSessions = 0;
+    const categoryTotals = byCategory.map(({ session_count, total_sec, ...category }) => {
+        manualSeconds += total_sec;
+        totalSessions += session_count;
+        return { ...category, total_sec: Math.max(0, total_sec) };
+    });
     res.json({
-        total_manual_sec: Math.max(0, manualRow.total_manual_sec || 0),
-        total_sessions: manualRow.total_sessions || 0,
+        total_manual_sec: Math.max(0, manualSeconds),
+        total_sessions: totalSessions,
         total_app_sec: Math.max(0, appRow.total_app_sec || 0),
         study_sec: Math.max(0, studyRow?.total_sec || 0),
-        by_category: byCategory.map((c) => ({ ...c, total_sec: Math.max(0, c.total_sec || 0) })),
+        by_category: categoryTotals,
     });
 });
 // ─── Tasks ────────────────────────────────────────────────────────────────────

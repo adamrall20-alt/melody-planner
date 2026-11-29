@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import {
   BookHeart,
   BookOpen,
@@ -31,7 +31,6 @@ import type {
 } from '@shared/types';
 import { api } from '@/lib/api';
 import { toLocalDateStr } from '@/lib/date';
-import { MelodyCompanion } from '@/components/companion/MelodyCompanion';
 import { ActivityTrackerPanel } from '@/components/tracker/ActivityTrackerPanel';
 import { TasksRoutinesPanel } from '@/components/tasks/TasksRoutinesPanel';
 import { CalendarPanel } from '@/components/calendar/CalendarPanel';
@@ -41,6 +40,10 @@ import { MediaVaultPanel } from '@/components/media/MediaVaultPanel';
 import { SettingsPanel } from '@/components/settings/SettingsPanel';
 import { QuestsProgressPanel } from '@/components/gamification/QuestsProgressPanel';
 import { CategoryManagerModal } from '@/components/categories/CategoryManagerModal';
+
+const MelodyCompanion = lazy(async () => ({
+  default: (await import('@/components/companion/MelodyCompanion')).MelodyCompanion,
+}));
 
 type Tab = 'today' | 'study' | 'tracker' | 'quests' | 'journal' | 'vault' | 'calendar' | 'settings';
 
@@ -60,6 +63,18 @@ const MOBILE_PRIMARY_TABS: { id: Tab; label: string; icon: typeof CheckSquare; a
   { id: 'study', label: 'Study', icon: BookOpen, activeBg: 'var(--pastel-mint)' },
   { id: 'tracker', label: 'Time', icon: Clock, activeBg: 'var(--pastel-butter)' },
 ];
+
+function useMediaQuery(query: string) {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const media = window.matchMedia(query);
+    const update = () => setMatches(media.matches);
+    media.addEventListener('change', update);
+    update();
+    return () => media.removeEventListener('change', update);
+  }, [query]);
+  return matches;
+}
 
 export function App() {
   const [activeTab, setActiveTab] = useState<Tab>('today');
@@ -84,6 +99,8 @@ export function App() {
   const [unlocking, setUnlocking] = useState(false);
   const [companionVisible, setCompanionVisible] = useState(true);
   const isElectronDesktop = Boolean(window.melodyDesktop?.isElectron);
+  const showTodayTracker = useMediaQuery('(min-width: 48rem)');
+  const showPlannerCompanion = useMediaQuery('(min-width: 64rem)');
 
   useEffect(() => {
     if (!window.melodyDesktop) return;
@@ -214,16 +231,17 @@ export function App() {
   };
 
   const runningEntry = entries.find((e) => e.ended_at === null) ?? null;
+  const runningEntryId = runningEntry?.id;
+  const runningEntryTitle = runningEntry?.title;
 
   useEffect(() => {
-    if (runningEntry) {
+    if (runningEntryId !== undefined) {
       setMood('focus');
-      window.melodyDesktop?.notifyPlannerEvent('focus', runningEntry.title);
-    } else if (mood === 'focus') {
-      setMood('idle');
-      window.melodyDesktop?.notifyPlannerEvent('idle');
+      window.melodyDesktop?.notifyPlannerEvent('focus', runningEntryTitle);
+    } else {
+      setMood((current) => current === 'focus' ? 'idle' : current);
     }
-  }, [runningEntry]);
+  }, [runningEntryId, runningEntryTitle]);
 
   const triggerCelebrate = () => {
     setMood('celebrate');
@@ -428,14 +446,16 @@ export function App() {
         }`}
       >
         {/* Persistent 3D Companion on the LEFT (hidden on Study tab where the 50/50 3D Study Room takes over) */}
-        {activeTab !== 'study' && (
+        {activeTab !== 'study' && showPlannerCompanion && (
           <div className="hidden min-h-0 lg:block">
-            <MelodyCompanion
-              mood={mood}
-              activeActivityLabel={runningEntry?.title ?? null}
-              theme={settings.theme}
-              eyeTracking={settings.eye_tracking}
-            />
+            <Suspense fallback={null}>
+              <MelodyCompanion
+                mood={mood}
+                activeActivityLabel={runningEntry?.title ?? null}
+                theme={settings.theme}
+                eyeTracking={settings.eye_tracking}
+              />
+            </Suspense>
           </div>
         )}
 
@@ -453,7 +473,7 @@ export function App() {
                 onOpenCategoryManager={() => setCategoryModalOpen(true)}
               />
               {/* On mobile, keep Today focused on Tasks & Routines; Time & Apps has its own clean tab */}
-              <div className="hidden md:block">
+              {showTodayTracker && (
                 <ActivityTrackerPanel
                   selectedDate={selectedDate}
                   onSelectDate={setSelectedDate}
@@ -462,7 +482,7 @@ export function App() {
                   onEntriesChanged={() => void loadAll()}
                   onOpenCategoryManager={() => setCategoryModalOpen(true)}
                 />
-              </div>
+              )}
             </div>
           )}
 

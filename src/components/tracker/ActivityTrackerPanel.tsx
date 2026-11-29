@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Play, Square, Trash2, Monitor, Clock, Power, History, Trophy, Plus } from 'lucide-react';
 import type {
   AllTimeTotals,
@@ -31,14 +31,16 @@ export function ActivityTrackerPanel({
   const [mobileTab, setMobileTab] = useState<'timer' | 'apps' | 'history'>('timer');
   const [title, setTitle] = useState('');
   const [categoryId, setCategoryId] = useState<number | null>(categories[0]?.id ?? null);
-  const [nowMs, setNowMs] = useState(Date.now());
+  const [nowMs, setNowMs] = useState(Date.now);
   const [appSummary, setAppSummary] = useState<AppUsageSummary[]>([]);
   const [recentApps, setRecentApps] = useState<AppUsageLog[]>([]);
   const [trackerActive, setTrackerActive] = useState(true);
   const [history, setHistory] = useState<HistoryDaySummary[]>([]);
   const [totals, setTotals] = useState<AllTimeTotals | null>(null);
+  const latestLoad = useRef(0);
 
   const runningEntry = entries.find((e) => e.ended_at === null) ?? null;
+  const runningEntryId = runningEntry?.id;
 
   useEffect(() => {
     if (categoryId === null && categories.length > 0) {
@@ -47,17 +49,21 @@ export function ActivityTrackerPanel({
   }, [categories, categoryId]);
 
   useEffect(() => {
+    if (runningEntryId === undefined) return;
+    setNowMs(Date.now());
     const id = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(id);
-  }, []);
+  }, [runningEntryId]);
 
-  const loadAppUsageAndHistory = async () => {
+  const loadAppUsageAndHistory = useCallback(async () => {
+    const load = ++latestLoad.current;
     try {
       const [usage, hist, allTotals] = await Promise.all([
         api.getAppUsage(selectedDate),
         api.getHistory(14),
         api.getAllTimeTotals(),
       ]);
+      if (load !== latestLoad.current) return;
       setAppSummary(usage.summary);
       setRecentApps(usage.recent);
       setTrackerActive(usage.trackerActive);
@@ -66,13 +72,21 @@ export function ActivityTrackerPanel({
     } catch (err) {
       console.error(err);
     }
-  };
+  }, [selectedDate]);
 
   useEffect(() => {
-    void loadAppUsageAndHistory();
-    const id = setInterval(() => void loadAppUsageAndHistory(), 10000);
-    return () => clearInterval(id);
-  }, [selectedDate]);
+    const refresh = () => {
+      if (!document.hidden) void loadAppUsageAndHistory();
+    };
+    refresh();
+    const id = setInterval(refresh, 10000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      latestLoad.current += 1;
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [loadAppUsageAndHistory]);
 
   const handleStart = async (e: React.FormEvent) => {
     e.preventDefault();

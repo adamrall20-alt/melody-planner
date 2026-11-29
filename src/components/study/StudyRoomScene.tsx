@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { prepareMelody } from '@/lib/prepareMelody';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { VRMLoaderPlugin, VRMUtils, type VRM } from '@pixiv/three-vrm';
 import {
@@ -95,6 +96,7 @@ export function StudyRoomScene({
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.06;
     renderer.shadowMap.enabled = true;
+    renderer.shadowMap.autoUpdate = false;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(renderer.domElement);
 
@@ -155,6 +157,7 @@ export function StudyRoomScene({
     let currentVrm: VRM | null = null;
     let mixer: THREE.AnimationMixer | null = null;
     let hasCustomBedAnim = false;
+    let disposed = false;
 
     const loader = new GLTFLoader();
     loader.register((parser) => new VRMLoaderPlugin(parser));
@@ -164,6 +167,10 @@ export function StudyRoomScene({
     loader.load(
       '/models/study-room.glb',
       (roomGltf) => {
+        if (disposed) {
+          VRMUtils.deepDispose(roomGltf.scene);
+          return;
+        }
         roomGltf.scene.traverse((obj) => {
           if ((obj as THREE.Mesh).isMesh) {
             const mesh = obj as THREE.Mesh;
@@ -186,6 +193,8 @@ export function StudyRoomScene({
           }
         });
         scene.add(roomGltf.scene);
+        // The room is the only shadow caster and its geometry is static.
+        renderer.shadowMap.needsUpdate = true;
       },
       undefined,
       (err) => console.error('Failed to load study-room.glb:', err)
@@ -195,13 +204,12 @@ export function StudyRoomScene({
     loader.load(
       '/models/Melody.vrm',
       async (gltf) => {
+        if (disposed) {
+          VRMUtils.deepDispose(gltf.scene);
+          return;
+        }
         const vrm = gltf.userData.vrm as VRM;
-        VRMUtils.removeUnnecessaryVertices(gltf.scene);
-        VRMUtils.combineSkeletons(gltf.scene);
-        vrm.scene.traverse((obj) => {
-          obj.frustumCulled = false;
-        });
-        VRMUtils.rotateVRM0(vrm);
+        prepareMelody(vrm);
 
         if (vrm.lookAt) {
           vrm.lookAt.target = lookAtTarget;
@@ -214,24 +222,22 @@ export function StudyRoomScene({
 
         // Optional custom Blender study_bed.vrma override
         try {
-          const head = await fetch('/animations/study_bed.vrma', { method: 'HEAD' });
-          if (head.ok) {
-            const animGltf = await loader.loadAsync('/animations/study_bed.vrma');
-            const anims = animGltf.userData.vrmAnimations as VRMAnimation[] | undefined;
-            if (anims && anims.length > 0) {
-              mixer = new THREE.AnimationMixer(vrm.scene);
-              const clip = createVRMAnimationClip(anims[0], vrm);
-              const action = mixer.clipAction(clip);
-              action.loop = THREE.LoopRepeat;
-              action.play();
-              hasCustomBedAnim = true;
-            }
+          const animGltf = await loader.loadAsync('/animations/study_bed.vrma');
+          if (disposed) return;
+          const anims = animGltf.userData.vrmAnimations as VRMAnimation[] | undefined;
+          if (anims && anims.length > 0) {
+            mixer = new THREE.AnimationMixer(vrm.scene);
+            const clip = createVRMAnimationClip(anims[0], vrm);
+            const action = mixer.clipAction(clip);
+            action.loop = THREE.LoopRepeat;
+            action.play();
+            hasCustomBedAnim = true;
           }
         } catch {
           // Use procedural stomach-down chin-in-hands pose below
         }
 
-        setLoading(false);
+        if (!disposed) setLoading(false);
       },
       undefined,
       (err) => {
@@ -249,8 +255,8 @@ export function StudyRoomScene({
 
     const animate = () => {
       animFrame = requestAnimationFrame(animate);
-      const delta = clock.getDelta();
-      const elapsed = clock.getElapsedTime();
+      const delta = Math.min(clock.getDelta(), 0.05);
+      const elapsed = clock.elapsedTime;
 
       // Update lighting preset
       const mode = lightingRef.current;
@@ -449,9 +455,13 @@ export function StudyRoomScene({
     resizeObserver.observe(container);
 
     return () => {
+      disposed = true;
       cancelAnimationFrame(animFrame);
       resizeObserver.disconnect();
       controls.dispose();
+      mixer?.stopAllAction();
+      sunLight.shadow.dispose();
+      VRMUtils.deepDispose(scene);
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);

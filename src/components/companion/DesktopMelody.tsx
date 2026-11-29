@@ -8,6 +8,8 @@ import {
   type VRMAnimation,
 } from '@pixiv/three-vrm-animation';
 import { companionSounds } from '@/lib/companionSounds';
+import { prepareMelody } from '@/lib/prepareMelody';
+import { createDesktopMelodyHitTest } from './desktopMelodyHitTest';
 import type {
   CompanionConfig,
   CompanionEnergy,
@@ -71,7 +73,7 @@ export function DesktopMelody() {
     accessibilityTrusted: false,
   });
 
-  const posRef = useRef({ x: 900, y: 500 });
+  const posRef = useRef({ x: 900, y: 600 });
   const winSizeRef = useRef({ width: 250, height: 300 });
   const workAreaRef = useRef({ x: 0, y: 25, width: 1440, height: 875 });
   const cursorScreenRef = useRef({ x: 720, y: 450 });
@@ -86,7 +88,6 @@ export function DesktopMelody() {
   const playAnimRef = useRef<((next: CompanionAnimState, speed?: number) => void) | null>(null);
   const moveTargetRef = useRef<{
     x: number;
-    y: number;
     fast?: boolean;
     onArrive?: () => void;
   } | null>(null);
@@ -147,7 +148,7 @@ export function DesktopMelody() {
         bubbleText?: string;
         particle?: { symbol: string; color: string; count?: number };
         sfx?: Parameters<typeof companionSounds.play>[0];
-        target?: { x: number; y: number; fast?: boolean; onArrive?: () => void } | null;
+        target?: { x: number; fast?: boolean; onArrive?: () => void } | null;
         animSpeed?: number;
       }
     ) => {
@@ -189,11 +190,10 @@ export function DesktopMelody() {
     (targetX: number, fast = false, onArrive?: () => void) => {
       const wa = workAreaRef.current;
       const ws = winSizeRef.current;
-      const floorY = getFloorY(wa, ws.height);
       const clampedX = Math.max(wa.x + 8, Math.min(wa.x + wa.width - ws.width - 8, targetX));
       enterState('walk', 14000, {
         animSpeed: fast ? 1.35 : 1.0,
-        target: { x: clampedX, y: floorY, fast, onArrive },
+        target: { x: clampedX, fast, onArrive },
       });
     },
     [enterState]
@@ -233,10 +233,18 @@ export function DesktopMelody() {
           lastUserActivityRef.current = now;
         }
         cursorScreenRef.current = { x: ev.x, y: ev.y };
+        const oldArea = workAreaRef.current;
+        const sizeChanged =
+          ev.windowWidth !== winSizeRef.current.width || ev.windowHeight !== winSizeRef.current.height;
+        const areaChanged =
+          oldArea.x !== ev.workArea.x || oldArea.y !== ev.workArea.y ||
+          oldArea.width !== ev.workArea.width || oldArea.height !== ev.workArea.height;
         winSizeRef.current = { width: ev.windowWidth, height: ev.windowHeight };
         workAreaRef.current = ev.workArea;
-        if (!isDraggingRef.current && !moveTargetRef.current) {
-          posRef.current = { x: ev.windowX, y: ev.windowY };
+        // Cursor samples can contain bounds from before the renderer's last move.
+        if ((sizeChanged || areaChanged) && !isDraggingRef.current) {
+          posRef.current.x = ev.windowX;
+          posRef.current.y = ev.windowY;
         }
         return;
       }
@@ -430,8 +438,8 @@ export function DesktopMelody() {
       premultipliedAlpha: false,
     });
     renderer.setClearColor(0x000000, 0);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
     renderer.setSize(width, height);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.1;
@@ -460,9 +468,18 @@ export function DesktopMelody() {
     let mixer: THREE.AnimationMixer | null = null;
     let activeAction: THREE.AnimationAction | null = null;
     const actionsByState = new Map<CompanionAnimState, THREE.AnimationAction>();
+    const fadingActions = new Map<THREE.AnimationAction, number>();
+    let disposed = false;
+    let ready = false;
+    const stillPreview = Boolean(previewAnim && previewTime !== null && Number.isFinite(previewTime));
+    let head: THREE.Object3D | null = null;
+    let neck: THREE.Object3D | null = null;
+    const headPose = new THREE.Quaternion();
+    const neckPose = new THREE.Quaternion();
 
     const raycaster = new THREE.Raycaster();
     const ndcPointer = new THREE.Vector2();
+    let hitsBody: ((ray: THREE.Ray) => boolean) | null = null;
 
     const loader = new GLTFLoader();
     loader.register((parser) => new VRMLoaderPlugin(parser));
@@ -470,17 +487,22 @@ export function DesktopMelody() {
 
     const playAnimation = (nextState: CompanionAnimState, speed = 1) => {
       const nextAction = actionsByState.get(nextState) ?? actionsByState.get('idle') ?? null;
-      if (!nextAction) return;
-      nextAction.timeScale = speed;
+      if (!nextAction || !mixer) return;
 
-      if (activeAction === nextAction) return;
+      if (activeAction === nextAction) {
+        nextAction.setEffectiveTimeScale(speed);
+        return;
+      }
 
+      fadingActions.delete(nextAction);
       nextAction.reset();
+      nextAction.setEffectiveTimeScale(speed);
       nextAction.setEffectiveWeight(1);
       nextAction.play();
 
       if (activeAction) {
-        activeAction.crossFadeTo(nextAction, CROSSFADE_SEC, true);
+        activeAction.crossFadeTo(nextAction, CROSSFADE_SEC);
+        fadingActions.set(activeAction, mixer.time + CROSSFADE_SEC);
       } else {
         nextAction.fadeIn(0.2);
       }
@@ -496,6 +518,7 @@ export function DesktopMelody() {
         ANIM_STATES.map(async (animName) => {
           try {
             const gltf = await loader.loadAsync(`/animations/${animName}.vrma`);
+            if (disposed) return;
             const vrmAnimations = gltf.userData.vrmAnimations as VRMAnimation[] | undefined;
             if (!vrmAnimations || vrmAnimations.length === 0 || !mixer) return;
             const clip = createVRMAnimationClip(vrmAnimations[0], vrm);
@@ -508,6 +531,7 @@ export function DesktopMelody() {
         })
       );
 
+      if (disposed) return;
       if (previewAnim && actionsByState.has(previewAnim)) {
         const action = actionsByState.get(previewAnim)!;
         action.reset();
@@ -528,21 +552,21 @@ export function DesktopMelody() {
           sfx: 'happy',
         });
       }
+      ready = true;
       setLoading(false);
+      if (stillPreview) renderer.render(scene, camera);
+      else startRendering();
     };
 
     loader.load(
       '/models/Melody.vrm',
       (gltf) => {
+        if (disposed) {
+          VRMUtils.deepDispose(gltf.scene);
+          return;
+        }
         const vrm = gltf.userData.vrm as VRM;
-        VRMUtils.removeUnnecessaryVertices(gltf.scene);
-        VRMUtils.combineSkeletons(gltf.scene);
-
-        vrm.scene.traverse((obj) => {
-          obj.frustumCulled = false;
-        });
-
-        VRMUtils.rotateVRM0(vrm);
+        prepareMelody(vrm);
 
         if (vrm.lookAt) {
           vrm.lookAt.target = lookAtTarget;
@@ -550,27 +574,31 @@ export function DesktopMelody() {
 
         scene.add(vrm.scene);
         currentVrm = vrm;
+        hitsBody = createDesktopMelodyHitTest(vrm);
+        head = vrm.humanoid.getNormalizedBoneNode('head');
+        neck = vrm.humanoid.getNormalizedBoneNode('neck');
+        if (head) headPose.copy(head.quaternion);
+        if (neck) neckPose.copy(neck.quaternion);
         void loadAllVrma(vrm);
       },
       undefined,
       (err) => {
+        if (disposed) return;
         console.error('Failed to load Melody.vrm in desktop companion:', err);
         setLoading(false);
       }
     );
 
     const checkHitMelody = (clientX: number, clientY: number): boolean => {
-      if (!currentVrm) return true;
       const rect = renderer.domElement.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return false;
-      ndcPointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-      ndcPointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-      raycaster.setFromCamera(ndcPointer, camera);
-      const hits = raycaster.intersectObject(currentVrm.scene, true);
-      if (hits.length > 0) return true;
       const nx = (clientX - rect.left) / rect.width;
       const ny = (clientY - rect.top) / rect.height;
-      return nx > 0.25 && nx < 0.75 && ny > 0.22 && ny < 0.94;
+      if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return false;
+      if (!hitsBody || (nx > 0.25 && nx < 0.75 && ny > 0.22 && ny < 0.94)) return true;
+      ndcPointer.set(nx * 2 - 1, 1 - ny * 2);
+      raycaster.setFromCamera(ndcPointer, camera);
+      return hitsBody(raycaster.ray);
     };
 
     const setClickThrough = (ignore: boolean) => {
@@ -579,8 +607,41 @@ export function DesktopMelody() {
       window.melodyDesktop?.setIgnoreMouseEvents(ignore);
     };
 
+    let pendingHover: PointerEvent | null = null;
+    let positionDirty = false;
+    let lastSentX = NaN;
+    let lastSentY = NaN;
+
+    const flushPosition = () => {
+      if (!positionDirty) return;
+      positionDirty = false;
+      const x = Math.round(posRef.current.x);
+      const y = Math.round(posRef.current.y);
+      if (x === lastSentX && y === lastSentY) return;
+      lastSentX = x;
+      lastSentY = y;
+      window.melodyDesktop?.setWindowPosition(x, y);
+    };
+
     const onPointerMove = (e: PointerEvent) => {
       if (previewAnim) return;
+
+      if (isPointerDownRef.current && !isDraggingRef.current) {
+        const moved = Math.hypot(
+          e.screenX - dragStartScreenRef.current.x,
+          e.screenY - dragStartScreenRef.current.y
+        );
+        if (moved <= 5) return;
+
+        isDraggingRef.current = true;
+        isFallingRef.current = false;
+        fallVelocityYRef.current = 0;
+        setClickThrough(false);
+        enterState('sit', 60000, {
+          bubbleText: pick(EXCLAMATIONS.drag),
+          sfx: 'pickup',
+        });
+      }
 
       if (isDraggingRef.current) {
         const dx = e.screenX - dragStartScreenRef.current.x;
@@ -596,30 +657,16 @@ export function DesktopMelody() {
           0.35
         );
         lastDragXRef.current = e.screenX;
-        posRef.current = { x: nextX, y: nextY };
-        window.melodyDesktop?.setWindowPosition(nextX, nextY);
+        posRef.current.x = nextX;
+        posRef.current.y = nextY;
+        positionDirty = true;
         return;
       }
 
-      if (isPointerDownRef.current) {
-        const moved = Math.hypot(
-          e.screenX - dragStartScreenRef.current.x,
-          e.screenY - dragStartScreenRef.current.y
-        );
-        if (moved > 5) {
-          isDraggingRef.current = true;
-          isFallingRef.current = false;
-          fallVelocityYRef.current = 0;
-          lastDragXRef.current = e.screenX;
-          setClickThrough(false);
-          enterState('sit', 60000, {
-            bubbleText: pick(EXCLAMATIONS.drag),
-            sfx: 'pickup',
-          });
-        }
-        return;
-      }
+      pendingHover = e;
+    };
 
+    const updateHover = (e: PointerEvent) => {
       const overMelody = checkHitMelody(e.clientX, e.clientY);
       setClickThrough(!overMelody);
 
@@ -660,6 +707,7 @@ export function DesktopMelody() {
     const onPointerDown = (e: PointerEvent) => {
       if (previewAnim || e.button !== 0) return;
       if (!checkHitMelody(e.clientX, e.clientY)) return;
+      pendingHover = null;
       isPointerDownRef.current = true;
       isDraggingRef.current = false;
       dragStartScreenRef.current = { x: e.screenX, y: e.screenY };
@@ -679,6 +727,7 @@ export function DesktopMelody() {
       }
 
       if (isDraggingRef.current) {
+        if (e.type === 'pointerup') onPointerMove(e);
         isDraggingRef.current = false;
         dragTiltRef.current = 0;
         const floorY = getFloorY(workAreaRef.current, winSizeRef.current.height);
@@ -688,15 +737,16 @@ export function DesktopMelody() {
           fallVelocityYRef.current = 0;
         } else {
           posRef.current.y = floorY;
-          window.melodyDesktop?.setWindowPosition(posRef.current.x, floorY);
+          positionDirty = true;
           enterState('idle', 5000, {
             bubbleText: pick(EXCLAMATIONS.drop),
             particle: { symbol: '✦', color: '#fbbf24', count: 2 },
             sfx: 'drop',
           });
         }
+        flushPosition();
         scheduleNextDecision(configRef.current.energy);
-      } else {
+      } else if (e.type === 'pointerup') {
         const roll = Math.random();
         if (roll < 0.5) {
           enterState('wave', 2400, {
@@ -728,6 +778,7 @@ export function DesktopMelody() {
     };
 
     const onPointerLeave = () => {
+      pendingHover = null;
       if (!isDraggingRef.current && !previewAnim) {
         setClickThrough(true);
       }
@@ -736,17 +787,18 @@ export function DesktopMelody() {
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
     renderer.domElement.addEventListener('dblclick', onDoubleClick);
     renderer.domElement.addEventListener('contextmenu', onContextMenu);
     window.addEventListener('pointerleave', onPointerLeave);
 
-    const clock = new THREE.Clock();
     let blinkTimer = 0;
     let nextBlinkIn = 2.5;
     let smoothLookX = 0;
     let smoothLookY = 0;
     let lastStepSoundAt = 0;
-    let animFrame = 0;
+    let animFrame: number | null = null;
+    let lastFrameAt: number | null = null;
 
     const pickAutonomousAction = (now: number) => {
       if (isFallingRef.current) return;
@@ -807,13 +859,26 @@ export function DesktopMelody() {
       scheduleNextDecision(energy);
     };
 
-    const animate = () => {
+    const animate = (now: number) => {
       animFrame = requestAnimationFrame(animate);
-      const delta = Math.min(0.05, clock.getDelta());
-      const now = performance.now();
+      const frameSeconds = lastFrameAt === null ? 0 : (now - lastFrameAt) / 1000;
+      const delta = Math.min(0.05, frameSeconds);
+      const motionDelta = Math.min(0.1, frameSeconds);
+      lastFrameAt = now;
 
+      // Restore the clip pose before the mixer samples the next frame.
+      if (!previewAnim) {
+        head?.quaternion.copy(headPose);
+        neck?.quaternion.copy(neckPose);
+      }
       if (mixer) {
-        mixer.update(delta);
+        mixer.update(motionDelta);
+        for (const [action, endTime] of fadingActions) {
+          if (mixer.time >= endTime) {
+            action.stop();
+            fadingActions.delete(action);
+          }
+        }
       }
 
       if (!previewAnim) {
@@ -824,21 +889,20 @@ export function DesktopMelody() {
         if (!isDraggingRef.current && (isFallingRef.current || posRef.current.y < floorY - 2)) {
           isFallingRef.current = true;
           moveTargetRef.current = null;
-          fallVelocityYRef.current = Math.min(1800, fallVelocityYRef.current + 2600 * delta);
-          posRef.current.y += fallVelocityYRef.current * delta;
+          const initialVelocity = fallVelocityYRef.current;
+          fallVelocityYRef.current = Math.min(1800, initialVelocity + 2600 * motionDelta);
+          posRef.current.y += (initialVelocity + fallVelocityYRef.current) * 0.5 * motionDelta;
+          positionDirty = true;
 
           if (posRef.current.y >= floorY) {
             posRef.current.y = floorY;
             fallVelocityYRef.current = 0;
             isFallingRef.current = false;
-            window.melodyDesktop?.setWindowPosition(posRef.current.x, floorY);
             enterState('idle', 4500, {
               bubbleText: pick(EXCLAMATIONS.drop),
               particle: { symbol: '✦', color: '#fbbf24', count: 3 },
               sfx: 'drop',
             });
-          } else {
-            window.melodyDesktop?.setWindowPosition(posRef.current.x, posRef.current.y);
           }
         } else if (!isDraggingRef.current) {
           const target = moveTargetRef.current;
@@ -852,9 +916,11 @@ export function DesktopMelody() {
                 ? 85
                 : 130;
 
-            if (dist <= 4) {
-              posRef.current = { x: target.x, y: floorY };
-              window.melodyDesktop?.setWindowPosition(target.x, floorY);
+            const step = speedPxPerSec * motionDelta;
+            positionDirty = true;
+            if (dist <= step) {
+              posRef.current.x = target.x;
+              posRef.current.y = floorY;
               const onArrive = target.onArrive;
               moveTargetRef.current = null;
               targetYawRef.current = 0;
@@ -864,10 +930,8 @@ export function DesktopMelody() {
                 enterState('idle', 4500);
               }
             } else {
-              const step = Math.min(dist, speedPxPerSec * delta);
               posRef.current.x += Math.sign(dx) * step;
               posRef.current.y = floorY;
-              window.melodyDesktop?.setWindowPosition(posRef.current.x, floorY);
 
               targetYawRef.current = dx > 0 ? 0.62 : -0.62;
 
@@ -880,11 +944,11 @@ export function DesktopMelody() {
             targetYawRef.current = 0;
           }
 
-          if (st !== 'walk' && now - stateStartRef.current >= stateDurationRef.current) {
+          if (stateRef.current !== 'walk' && now - stateStartRef.current >= stateDurationRef.current) {
             enterState('idle', 6000);
           }
 
-          if (st === 'idle' && now >= nextAutoDecisionRef.current) {
+          if (stateRef.current === 'idle' && now >= nextAutoDecisionRef.current) {
             pickAutonomousAction(now);
           }
         }
@@ -893,6 +957,12 @@ export function DesktopMelody() {
         facingYawRef.current +=
           (targetYawRef.current - facingYawRef.current) * Math.min(1, delta * 8);
         dragTiltRef.current *= Math.max(0, 1 - delta * 8);
+        flushPosition();
+        if (pendingHover) {
+          const event = pendingHover;
+          pendingHover = null;
+          updateHover(event);
+        }
       }
 
       if (currentVrm) {
@@ -913,13 +983,13 @@ export function DesktopMelody() {
 
           lookAtTarget.position.set(smoothLookX * 1.6, 1.42 + smoothLookY * 0.9, 2.2);
 
-          const head = currentVrm.humanoid?.getNormalizedBoneNode('head');
-          const neck = currentVrm.humanoid?.getNormalizedBoneNode('neck');
           if (neck) {
+            neckPose.copy(neck.quaternion);
             neck.rotation.y += smoothLookX * 0.1;
             neck.rotation.x -= smoothLookY * 0.06;
           }
           if (head) {
+            headPose.copy(head.quaternion);
             head.rotation.y = THREE.MathUtils.clamp(head.rotation.y + smoothLookX * 0.18, -0.5, 0.5);
             head.rotation.x = THREE.MathUtils.clamp(head.rotation.x - smoothLookY * 0.12, -0.35, 0.35);
           }
@@ -951,7 +1021,24 @@ export function DesktopMelody() {
       renderer.render(scene, camera);
     };
 
-    animate();
+    function stopRendering() {
+      if (animFrame !== null) cancelAnimationFrame(animFrame);
+      animFrame = null;
+      lastFrameAt = null;
+      pendingHover = null;
+    }
+
+    function startRendering() {
+      if (ready && !stillPreview && !document.hidden && animFrame === null) {
+        animFrame = requestAnimationFrame(animate);
+      }
+    }
+
+    const onVisibilityChange = () => {
+      if (document.hidden) stopRendering();
+      else startRendering();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -960,21 +1047,27 @@ export function DesktopMelody() {
           camera.aspect = w / h;
           camera.updateProjectionMatrix();
           renderer.setSize(w, h);
+          if (ready && stillPreview) renderer.render(scene, camera);
         }
       }
     });
     resizeObserver.observe(container);
 
     return () => {
-      cancelAnimationFrame(animFrame);
+      disposed = true;
+      stopRendering();
       playAnimRef.current = null;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       resizeObserver.disconnect();
       window.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
       renderer.domElement.removeEventListener('dblclick', onDoubleClick);
       renderer.domElement.removeEventListener('contextmenu', onContextMenu);
       window.removeEventListener('pointerleave', onPointerLeave);
+      mixer?.stopAllAction();
+      VRMUtils.deepDispose(scene);
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);

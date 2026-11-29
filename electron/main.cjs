@@ -296,9 +296,8 @@ function buildCompanionUrl() {
   return url.toString();
 }
 
-function getWorkAreaForCompanion() {
-  if (companionWin && !companionWin.isDestroyed()) {
-    const bounds = companionWin.getBounds();
+function getWorkAreaForCompanion(bounds) {
+  if (bounds) {
     const center = {
       x: bounds.x + Math.round(bounds.width / 2),
       y: bounds.y + Math.round(bounds.height / 2),
@@ -312,7 +311,7 @@ function applyCompanionSize(sizeKey) {
   const dims = SIZE_DIMENSIONS[sizeKey] || SIZE_DIMENSIONS.medium;
   if (!companionWin || companionWin.isDestroyed()) return;
   const oldBounds = companionWin.getBounds();
-  const workArea = getWorkAreaForCompanion();
+  const workArea = getWorkAreaForCompanion(oldBounds);
   // Anchor bottom-center so resizing grows upward from her feet
   const centerX = oldBounds.x + oldBounds.width / 2;
   const bottomY = oldBounds.y + oldBounds.height;
@@ -454,7 +453,7 @@ function startBackgroundPollers() {
       lastCursorX = pt.x;
       lastCursorY = pt.y;
       const bounds = companionWin.getBounds();
-      const workArea = getWorkAreaForCompanion();
+      const workArea = getWorkAreaForCompanion(bounds);
       sendToCompanion({
         type: 'cursor',
         x: pt.x,
@@ -688,10 +687,13 @@ function createCompanionWindow() {
 
   win.on('closed', () => {
     if (companionWin === win) {
+      stopBackgroundPollers();
       companionWin = null;
       refreshTrayMenu();
     }
   });
+  win.on('hide', stopBackgroundPollers);
+  win.on('show', startBackgroundPollers);
 
   win.loadURL(buildCompanionUrl());
   companionWin = win;
@@ -711,7 +713,6 @@ function toggleCompanionWindow() {
     return false;
   }
   companionWin.showInactive();
-  startBackgroundPollers();
   refreshTrayMenu();
   return true;
 }
@@ -824,17 +825,17 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('companion:get-screen-state', () => {
-    const workArea = getWorkAreaForCompanion();
     const cursor = screen.getCursorScreenPoint();
     const bounds =
       companionWin && !companionWin.isDestroyed()
         ? companionWin.getBounds()
-        : { x: workArea.x, y: workArea.y, width: 250, height: 300 };
+        : null;
+    const workArea = getWorkAreaForCompanion(bounds);
     return {
-      windowX: bounds.x,
-      windowY: bounds.y,
-      windowWidth: bounds.width,
-      windowHeight: bounds.height,
+      windowX: bounds?.x ?? workArea.x,
+      windowY: bounds?.y ?? workArea.y,
+      windowWidth: bounds?.width ?? SIZE_DIMENSIONS.medium.width,
+      windowHeight: bounds?.height ?? SIZE_DIMENSIONS.medium.height,
       workArea,
       cursor,
     };

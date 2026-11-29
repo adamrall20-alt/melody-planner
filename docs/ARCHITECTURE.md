@@ -11,6 +11,13 @@ A local-first, cross-platform (macOS & Windows) life planner with a cozy 3D VRM 
 - **Database:** SQLite (`better-sqlite3`) with versioned SQL migrations
 - **Active-Window Tracker:** Cross-platform OS watcher (macOS AppleScript/JXA + Windows PowerShell/Win32, swappable cleanly)
 
+## Rendering and polling
+
+- Desktop Melody runs in a transparent Electron window. Walking, dragging and falling send position updates at most once per animation frame. Cursor hit-testing uses the central interaction area and a body outline approximated from the animated rig.
+- The desktop companion caps canvas pixel density at 1.5× on high-density displays. Hiding it pauses its animation and desktop input pollers.
+- The planner loads the sidebar avatar only at desktop widths, and the Study Room loads when the Study tab opens. The room reuses its static shadow map during animation. Both views release their WebGL resources when unmounted.
+- On narrow screens, the tracker loads through the Time tab. The tracker refreshes activity and history when the planner is visible. Vault images load near the viewport, and voice memos load on playback.
+
 ## Directory Structure
 
 ```

@@ -209,7 +209,7 @@ export function MediaVaultPanel({ selectedDate }: MediaVaultPanelProps) {
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
-                  <audio controls src={memo.url} className="h-8 max-w-[220px]" />
+                  <audio controls preload="none" src={memo.url} className="h-8 max-w-[220px]" />
                   <button
                     type="button"
                     onClick={() => void handleDelete(memo.id)}
@@ -281,6 +281,8 @@ export function MediaVaultPanel({ selectedDate }: MediaVaultPanelProps) {
                   <img
                     src={img.url}
                     alt={img.title}
+                    loading="lazy"
+                    decoding="async"
                     className="h-32 w-full object-cover transition duration-300 group-hover:scale-105"
                   />
                   <div className="p-2.5">

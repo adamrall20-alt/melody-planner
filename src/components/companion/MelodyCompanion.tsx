@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { prepareMelody } from '@/lib/prepareMelody';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { VRMLoaderPlugin, VRMUtils, type VRM } from '@pixiv/three-vrm';
 import {
@@ -127,6 +128,7 @@ export function MelodyCompanion({
     let currentVrm: VRM | null = null;
     let mixer: THREE.AnimationMixer | null = null;
     let activeAction: THREE.AnimationAction | null = null;
+    let disposed = false;
     const actionsByMood = new Map<CompanionMood, THREE.AnimationAction>();
 
     const loader = new GLTFLoader();
@@ -174,9 +176,8 @@ export function MelodyCompanion({
         moods.map(async (m) => {
           const url = `/animations/${m}.vrma`;
           try {
-            const head = await fetch(url, { method: 'HEAD' });
-            if (!head.ok) return;
             const gltf = await loader.loadAsync(url);
+            if (disposed) return;
             const vrmAnimations = gltf.userData.vrmAnimations as VRMAnimation[] | undefined;
             if (!vrmAnimations || vrmAnimations.length === 0 || !mixer) return;
             const clip = createVRMAnimationClip(vrmAnimations[0], vrm);
@@ -194,7 +195,7 @@ export function MelodyCompanion({
         })
       );
 
-      if (actionsByMood.size > 0) {
+      if (!disposed && actionsByMood.size > 0) {
         playMoodAnimation(moodRef.current);
       }
     };
@@ -202,15 +203,12 @@ export function MelodyCompanion({
     loader.load(
       '/models/Melody.vrm',
       (gltf) => {
+        if (disposed) {
+          VRMUtils.deepDispose(gltf.scene);
+          return;
+        }
         const vrm = gltf.userData.vrm as VRM;
-        VRMUtils.removeUnnecessaryVertices(gltf.scene);
-        VRMUtils.combineSkeletons(gltf.scene);
-
-        vrm.scene.traverse((obj) => {
-          obj.frustumCulled = false;
-        });
-
-        VRMUtils.rotateVRM0(vrm);
+        prepareMelody(vrm);
 
         if (vrm.lookAt) {
           vrm.lookAt.target = lookAtTarget;
@@ -234,6 +232,7 @@ export function MelodyCompanion({
       },
       undefined,
       (err) => {
+        if (disposed) return;
         console.error('Failed to load Melody.vrm:', err);
         setError('Could not load Melody.vrm');
         setLoading(false);
@@ -249,8 +248,8 @@ export function MelodyCompanion({
 
     const animate = () => {
       animFrame = requestAnimationFrame(animate);
-      const delta = clock.getDelta();
-      const elapsed = clock.getElapsedTime();
+      const delta = Math.min(clock.getDelta(), 0.05);
+      const elapsed = clock.elapsedTime;
 
       if (mixer && activeAction) {
         mixer.update(delta);
@@ -395,7 +394,7 @@ export function MelodyCompanion({
       controls.target.y += (desiredTargetY - controls.target.y) * 0.14;
 
       controls.update();
-      renderer.render(scene, camera);
+      if (currentVrm) renderer.render(scene, camera);
     };
 
     animate();
@@ -413,10 +412,13 @@ export function MelodyCompanion({
     resizeObserver.observe(container);
 
     return () => {
+      disposed = true;
       cancelAnimationFrame(animFrame);
       playMoodAnimRef.current = null;
       resizeObserver.disconnect();
       controls.dispose();
+      mixer?.stopAllAction();
+      VRMUtils.deepDispose(scene);
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
